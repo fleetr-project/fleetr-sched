@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-sched"
+version = "0.0.0"
+edition = "2021"
+description = "Scheduler: filter -> score -> CAS bind."
+publish = false
