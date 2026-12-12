@@ -221,6 +221,28 @@ mod tests {
                 vec![pod("p1", 100, 100, None), pod("p2", 100, 100, None)],
                 vec![("p1", "a"), ("p2", "b")],
             ),
+            // Same free CPU, different free memory: the name tie-break would pick "a".
+            (
+                "memory decides when cpu is equal",
+                vec![a(), b()],
+                vec![
+                    pod("x", 500, 800, Some("a")),
+                    pod("y", 500, 100, Some("b")),
+                    pod("p", 1, 1, None),
+                ],
+                vec![("p", "b")],
+            ),
+            // Same free memory, different free CPU: the name tie-break would pick "a".
+            (
+                "cpu decides when memory is equal",
+                vec![a(), b()],
+                vec![
+                    pod("x", 800, 500, Some("a")),
+                    pod("y", 100, 500, Some("b")),
+                    pod("p", 1, 1, None),
+                ],
+                vec![("p", "b")],
+            ),
             ("no nodes", vec![], vec![pod("p", 0, 0, None)], vec![]),
         ];
         for (name, nodes, pods, want) in cases {
