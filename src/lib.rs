@@ -42,6 +42,14 @@ fn request(pod: &Pod) -> Amount {
     })
 }
 
+/// True when every node selector pair equals the Node's label of the same key.
+fn selects(pod: &Pod, node: &Node) -> bool {
+    pod.spec
+        .node_selector
+        .iter()
+        .all(|(k, v)| node.metadata.labels.get(k) == Some(v))
+}
+
 fn consumes(pod: &Pod) -> bool {
     !matches!(pod.status.phase, PodPhase::Succeeded | PodPhase::Failed)
 }
@@ -54,13 +62,12 @@ fn score(cap: Amount, used: Amount) -> u128 {
 
 /// Decide a Node for every unscheduled, non-terminal Pod, in Pod name order.
 ///
-/// Filter: Node is Ready, not unschedulable, and the Pod's requests fit in
-/// capacity minus what non-terminal Pods already bound to it request.
+/// Filter: Node is Ready, not unschedulable, its labels contain every key/value
+/// of the Pod's node selector (an empty selector matches every Node), and the
+/// Pod's requests fit in capacity minus what non-terminal Pods already bound to it request.
 /// Score: least-allocated; ties go to the lexicographically smallest Node name.
 /// Pods that fit nowhere get no decision. Decisions in one call account for
 /// each other, so a batch never overcommits a Node.
-// shortcut: no node selector filter yet because PodSpec has no nodeSelector field;
-// add it once fleetr-api exposes one (see the fleetr-sched#1 comments).
 pub fn schedule(nodes: &[Node], pods: &[Pod]) -> Vec<Bind> {
     let mut used: BTreeMap<&str, Amount> = BTreeMap::new();
     for p in pods.iter().filter(|p| consumes(p)) {
@@ -81,7 +88,7 @@ pub fn schedule(nodes: &[Node], pods: &[Pod]) -> Vec<Bind> {
         let req = request(pod);
         let best = nodes
             .iter()
-            .filter(|n| n.status.ready && !n.spec.unschedulable)
+            .filter(|n| n.status.ready && !n.spec.unschedulable && selects(pod, n))
             .filter_map(|n| {
                 let u = used
                     .get(n.metadata.name.as_str())
@@ -168,6 +175,22 @@ mod tests {
         cordoned.spec.unschedulable = true;
         let mut done = pod("done", 900, 900, Some("a"));
         done.status.phase = PodPhase::Succeeded;
+        let labeled = |name: &str, kv: &[(&str, &str)]| {
+            let mut n = node(name, 1000, 1000, 1);
+            n.metadata.labels = kv
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            n
+        };
+        let selecting = |kv: &[(&str, &str)]| {
+            let mut p = pod("p", 1, 1, None);
+            p.spec.node_selector = kv
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            p
+        };
         type Case = (
             &'static str,
             Vec<Node>,
@@ -257,6 +280,42 @@ mod tests {
                 ],
                 vec![("p", "b")],
             ),
+            (
+                "selector match beats a better scored node",
+                vec![
+                    labeled("a", &[("disk", "hdd")]),
+                    labeled("b", &[("disk", "ssd")]),
+                ],
+                vec![pod("x", 500, 500, Some("b")), selecting(&[("disk", "ssd")])],
+                vec![("p", "b")],
+            ),
+            (
+                "selector value mismatch",
+                vec![labeled("a", &[("disk", "hdd")])],
+                vec![selecting(&[("disk", "ssd")])],
+                vec![],
+            ),
+            (
+                "selector label missing",
+                vec![labeled("a", &[("zone", "z1")])],
+                vec![selecting(&[("disk", "ssd")])],
+                vec![],
+            ),
+            (
+                "selector needs every pair",
+                vec![
+                    labeled("a", &[("disk", "ssd")]),
+                    labeled("b", &[("disk", "ssd"), ("zone", "z1")]),
+                ],
+                vec![selecting(&[("disk", "ssd"), ("zone", "z1")])],
+                vec![("p", "b")],
+            ),
+            (
+                "empty selector matches labeled node",
+                vec![labeled("a", &[("disk", "ssd")])],
+                vec![selecting(&[])],
+                vec![("p", "a")],
+            ),
             ("no nodes", vec![], vec![pod("p", 0, 0, None)], vec![]),
         ];
         for (name, nodes, pods, want) in cases {
@@ -294,7 +353,7 @@ mod tests {
     }
 
     /// Property: no Node gains a Pod beyond its capacity, only eligible Nodes
-    /// are chosen, a Pod left unbound fits on no eligible Node, and input order
+    /// are chosen, a Pod left unbound fits on no eligible Node its selector matches, every bound Pod's selector matches its Node, and input order
     /// does not change the result.
     #[test]
     fn random_never_overcommits() {
@@ -305,6 +364,13 @@ mod tests {
                     let mut n = node(&format!("n{i}"), r.below(2000), r.below(2000), r.next());
                     n.status.ready = r.below(5) != 0;
                     n.spec.unschedulable = r.below(5) == 0;
+                    for k in 0..3 {
+                        if r.below(2) == 0 {
+                            n.metadata
+                                .labels
+                                .insert(format!("k{k}"), format!("v{}", r.below(2)));
+                        }
+                    }
                     n
                 })
                 .collect();
@@ -315,6 +381,13 @@ mod tests {
                     let mut p = pod(&format!("p{i}"), r.below(800), r.below(800), on.as_deref());
                     if r.below(6) == 0 {
                         p.status.phase = PodPhase::Failed;
+                    }
+                    for k in 0..3 {
+                        if r.below(4) == 0 {
+                            p.spec
+                                .node_selector
+                                .insert(format!("k{k}"), format!("v{}", r.below(2)));
+                        }
                     }
                     p
                 })
@@ -343,6 +416,15 @@ mod tests {
                     total(false),
                 );
                 if all != total(true) {
+                    for b in binds.iter().filter(|b| &b.node == name) {
+                        let p = pods.iter().find(|p| p.metadata.name == b.pod).unwrap();
+                        assert!(
+                            selects(p, n),
+                            "seed {seed}: {} ignores selector of {}",
+                            name,
+                            b.pod
+                        );
+                    }
                     assert!(
                         n.status.ready && !n.spec.unschedulable,
                         "seed {seed}: ineligible {name} chosen"
@@ -358,7 +440,7 @@ mod tests {
                         .iter()
                         .filter(|p| p.spec.node_name.is_none() && consumes(p))
                     {
-                        if binds.iter().all(|b| b.pod != p.metadata.name) {
+                        if binds.iter().all(|b| b.pod != p.metadata.name) && selects(p, n) {
                             let q = request(p);
                             assert!(
                                 all.0 + q.0 > cap.0 || all.1 + q.1 > cap.1,
