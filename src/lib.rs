@@ -1,13 +1,27 @@
-//! Scheduler: filter -> score -> CAS bind.
+//! Scheduler: filter -> score -> bind.
 //!
 //! Pure function from a snapshot of Nodes and Pods to bind decisions. The
-//! caller writes each [`Bind`] with compare-and-swap on both resourceVersions,
-//! so a decision made from a stale snapshot is rejected instead of overcommitting.
+//! caller writes each [`Bind`] to the Pod with compare-and-swap on
+//! `pod_resource_version`, so a Pod that changed since the snapshot is not bound.
+//!
+//! Overcommit protection is weaker: `node_resource_version` protects a Node only
+//! if the binder also writes the Node (bumping its resourceVersion) in the same
+//! atomic step. fleetr-api offers only single-object CAS today, and binding a Pod
+//! does not change the Node, so two runs from snapshots that each miss the
+//! other's bind can both succeed and overcommit. For now correctness relies on a
+//! single scheduler that re-reads a fresh snapshot after each batch of binds.
+//!
+//! shortcut: no atomic Pod+Node bind; upgrade to fleetr-api multi-object CAS or a bind operation (fleetr-project/fleetr-api#25).
 
 use fleetr_api::types::{Node, Pod, PodPhase};
 use std::collections::BTreeMap;
 
-/// Assign `pod` to `node`; valid only while both are still at these resourceVersions.
+/// Assign `pod` to `node`.
+///
+/// The Pod write must use CAS on `pod_resource_version`. `node_resource_version`
+/// is the Node's version in the snapshot; it guards against overcommit only when
+/// the binder writes the Node atomically with the Pod, which fleetr-api does not
+/// offer yet (see the crate docs and fleetr-project/fleetr-api#25).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bind {
     pub pod: String,
