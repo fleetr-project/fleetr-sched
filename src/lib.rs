@@ -65,13 +65,17 @@ fn score(cap: Amount, used: Amount) -> u128 {
 /// Filter: Node is Ready, not unschedulable, its labels contain every key/value
 /// of the Pod's node selector (an empty selector matches every Node), and the
 /// Pod's requests fit in capacity minus what non-terminal Pods already bound to it request.
-/// Score: least-allocated; ties go to the lexicographically smallest Node name.
+/// Score: least-allocated; ties go to the Node with the fewest consuming Pods
+/// (already bound plus decided earlier in this call), then to the
+/// lexicographically smallest Node name.
 /// Pods that fit nowhere get no decision. Decisions in one call account for
 /// each other, so a batch never overcommits a Node.
 pub fn schedule(nodes: &[Node], pods: &[Pod]) -> Vec<Bind> {
     let mut used: BTreeMap<&str, Amount> = BTreeMap::new();
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
     for p in pods.iter().filter(|p| consumes(p)) {
         if let Some(n) = &p.spec.node_name {
+            *count.entry(n.as_str()).or_default() += 1;
             let r = request(p);
             let u = used.entry(n.as_str()).or_default();
             *u = (u.0 + r.0, u.1 + r.1);
@@ -97,15 +101,18 @@ pub fn schedule(nodes: &[Node], pods: &[Pod]) -> Vec<Bind> {
                 let after = (u.0 + req.0, u.1 + req.1);
                 let cap = &n.spec.capacity;
                 let cap = (cap.cpu_millis as u128, cap.memory_bytes as u128);
-                (after.0 <= cap.0 && after.1 <= cap.1).then(|| (score(cap, after), n, after))
+                let c = count.get(n.metadata.name.as_str()).copied().unwrap_or(0);
+                (after.0 <= cap.0 && after.1 <= cap.1).then(|| (score(cap, after), c, n, after))
             })
-            // Highest score, then smallest name.
+            // Highest score, then fewest consuming Pods, then smallest name.
             .max_by(|a, b| {
                 a.0.cmp(&b.0)
-                    .then(b.1.metadata.name.cmp(&a.1.metadata.name))
+                    .then(b.1.cmp(&a.1))
+                    .then(b.2.metadata.name.cmp(&a.2.metadata.name))
             });
-        if let Some((_, node, after)) = best {
+        if let Some((_, _, node, after)) = best {
             used.insert(node.metadata.name.as_str(), after);
+            *count.entry(node.metadata.name.as_str()).or_default() += 1;
             binds.push(Bind {
                 pod: pod.metadata.name.clone(),
                 pod_resource_version: pod.metadata.resource_version,
@@ -163,6 +170,40 @@ mod tests {
             .iter()
             .map(|b| (b.pod.as_str(), b.node.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn zero_request_pods_spread_evenly() {
+        let nodes = vec![
+            node("a", 1000, 1000, 1),
+            node("b", 1000, 1000, 1),
+            node("c", 1000, 1000, 1),
+        ];
+        let pods: Vec<Pod> = (0..6).map(|i| pod(&format!("p{i}"), 0, 0, None)).collect();
+        let binds = schedule(&nodes, &pods);
+        assert_eq!(binds.len(), 6);
+        for n in ["a", "b", "c"] {
+            assert_eq!(binds.iter().filter(|b| b.node == n).count(), 2, "{n}");
+        }
+    }
+
+    #[test]
+    fn bound_pods_count_toward_tie_break() {
+        let nodes = vec![
+            node("a", 1000, 1000, 1),
+            node("b", 1000, 1000, 1),
+            node("c", 1000, 1000, 1),
+        ];
+        let pods = vec![
+            pod("x1", 0, 0, Some("a")),
+            pod("x2", 0, 0, Some("a")),
+            pod("x3", 0, 0, Some("b")),
+            pod("n1", 0, 0, None),
+            pod("n2", 0, 0, None),
+        ];
+        let binds = schedule(&nodes, &pods);
+        // c is emptiest, then b and c tie at one Pod each; smallest name wins.
+        assert_eq!(placed(&binds), vec![("n1", "c"), ("n2", "b")]);
     }
 
     #[test]
