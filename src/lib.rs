@@ -207,6 +207,19 @@ mod tests {
     }
 
     #[test]
+    fn score_beats_pod_count() {
+        let nodes = vec![node("a", 1000, 1000, 1), node("b", 1000, 1000, 1)];
+        let pods = vec![
+            pod("x1", 0, 0, Some("a")),
+            pod("x2", 0, 0, Some("a")),
+            pod("y1", 500, 500, Some("b")),
+            pod("n1", 100, 100, None),
+        ];
+        // a has more Pods but more free capacity: score wins over the Pod count.
+        assert_eq!(placed(&schedule(&nodes, &pods)), vec![("n1", "a")]);
+    }
+
+    #[test]
     fn table() {
         let a = || node("a", 1000, 1000, 11);
         let b = || node("b", 1000, 1000, 22);
