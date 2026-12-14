@@ -220,6 +220,23 @@ mod tests {
     }
 
     #[test]
+    fn terminal_pods_do_not_count_toward_tie_break() {
+        let nodes = vec![node("a", 1000, 1000, 1), node("b", 1000, 1000, 1)];
+        let mut done = pod("x1", 0, 0, Some("a"));
+        done.status.phase = PodPhase::Succeeded;
+        let mut failed = pod("x2", 0, 0, Some("a"));
+        failed.status.phase = PodPhase::Failed;
+        let pods = vec![
+            done,
+            failed,
+            pod("y1", 0, 0, Some("b")),
+            pod("n1", 0, 0, None),
+        ];
+        // a holds only finished Pods, so it counts as empty and wins over b.
+        assert_eq!(placed(&schedule(&nodes, &pods)), vec![("n1", "a")]);
+    }
+
+    #[test]
     fn table() {
         let a = || node("a", 1000, 1000, 11);
         let b = || node("b", 1000, 1000, 22);
