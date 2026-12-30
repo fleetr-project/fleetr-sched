@@ -1,27 +1,31 @@
 //! Scheduler: filter -> score -> bind.
 //!
 //! Pure function from a snapshot of Nodes and Pods to bind decisions. The
-//! caller writes each [`Bind`] to the Pod with compare-and-swap on
-//! `pod_resource_version`, so a Pod that changed since the snapshot is not bound.
+//! caller must write each [`Bind`] through fleetr-api's atomic bind operation
+//! (fleetr-project/fleetr-api#25, over HTTP in fleetr-project/fleetr-api#47),
+//! which compare-and-swaps both objects in one transaction: the Pod at
+//! `pod_resource_version` and the Node at `node_resource_version`. The bind
+//! rewrites the Node (bumping its resourceVersion), so a second bind to the
+//! same Node in the same batch must expect the Node revision the previous
+//! bind returned, not the snapshot's.
 //!
-//! Overcommit protection is weaker: `node_resource_version` protects a Node only
-//! if the binder also writes the Node (bumping its resourceVersion) in the same
-//! atomic step. fleetr-api offers only single-object CAS today, and binding a Pod
-//! does not change the Node, so two runs from snapshots that each miss the
-//! other's bind can both succeed and overcommit. For now correctness relies on a
-//! single scheduler that re-reads a fresh snapshot after each batch of binds.
-//!
-//! shortcut: no atomic Pod+Node bind; upgrade to fleetr-api multi-object CAS or a bind operation (fleetr-project/fleetr-api#25).
+//! That atomic Pod+Node CAS is what bounds overcommit across concurrent
+//! scheduler runs: two runs from snapshots that each miss the other's bind
+//! cannot both land on the same Node version, because the first bind moves
+//! the Node's resourceVersion. A conflict on either object means the snapshot
+//! is stale; the caller must re-snapshot and re-schedule rather than retry
+//! the same [`Bind`].
 
 use fleetr_api::types::{Node, Pod, PodPhase};
 use std::collections::BTreeMap;
 
 /// Assign `pod` to `node`.
 ///
-/// The Pod write must use CAS on `pod_resource_version`. `node_resource_version`
-/// is the Node's version in the snapshot; it guards against overcommit only when
-/// the binder writes the Node atomically with the Pod, which fleetr-api does not
-/// offer yet (see the crate docs and fleetr-project/fleetr-api#25).
+/// The caller must write this through the atomic bind operation, CAS-ing the
+/// Pod at `pod_resource_version` and the Node at `node_resource_version`
+/// together (see the crate docs). A conflict on either means re-snapshot and
+/// re-schedule; for a further bind to the same Node, expect the Node revision
+/// the previous bind returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bind {
     pub pod: String,
