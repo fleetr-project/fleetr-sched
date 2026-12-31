@@ -16,7 +16,7 @@
 //! is stale; the caller must re-snapshot and re-schedule rather than retry
 //! the same [`Bind`].
 
-use fleetr_api::types::{Node, Pod, PodPhase};
+use fleetr_api::types::{Node, Pod, PodPhase, ReplicaSyncState, Volume, VolumeClaim};
 use std::collections::BTreeMap;
 
 /// Assign `pod` to `node`.
@@ -64,6 +64,64 @@ fn score(cap: Amount, used: Amount) -> u128 {
     free(cap.0, used.0) + free(cap.1, used.1)
 }
 
+/// Weight of one locality hint point (see [`schedule_with_volumes`]).
+const LOCALITY_WEIGHT: i128 = 10;
+
+/// Locality component of one Volume for one Node, in hint points times
+/// [`LOCALITY_WEIGHT`]. Mirrors fleetr-volume's locality hints (healthy
+/// current = 100, minus lag, corrupt = 0), with two adaptations to the
+/// reported status: a `CatchingUp` replica caps at 99 so it never ties an
+/// in-sync one, and a diverged or corrupt replica scores -100 instead of 0
+/// so it loses to a healthy Node holding no replica at equal load (the
+/// volume stays readable through the share, so this is a preference, never
+/// a filter). A Node holding no replica of the Volume scores 0.
+fn volume_locality(volume: &Volume, node: &str) -> i128 {
+    let newest = volume
+        .status
+        .replicas
+        .iter()
+        .map(|r| r.generation)
+        .max()
+        .unwrap_or(0);
+    volume
+        .status
+        .replicas
+        .iter()
+        .filter(|r| r.node == node)
+        .map(|r| {
+            let lag = newest.saturating_sub(r.generation) as i128;
+            let hint = if r.corrupt_extents > 0 || r.state == ReplicaSyncState::Diverged {
+                -100
+            } else if r.state == ReplicaSyncState::InSync {
+                100
+            } else {
+                (99 - lag).max(1)
+            };
+            hint * LOCALITY_WEIGHT
+        })
+        // Duplicate entries for one Node: the best report wins, so the
+        // result does not depend on entry order.
+        .max()
+        .unwrap_or(0)
+}
+
+/// Total locality component of `pod` on `node`: the sum over its claims
+/// bound to a Volume present in `volumes`. Unbound claims, claims naming a
+/// missing Volume, and Volumes with no reported replicas contribute 0 to
+/// every Node (no penalty), so such Pods schedule exactly as without
+/// volumes. `claims` is the snapshot for the Pods' namespace: claim names
+/// in `PodSpec.volume_claims` are looked up in it by name.
+fn locality(pod: &Pod, node: &str, volumes: &[Volume], claims: &[VolumeClaim]) -> i128 {
+    pod.spec
+        .volume_claims
+        .iter()
+        .filter_map(|name| claims.iter().find(|c| &c.metadata.name == name))
+        .filter_map(|claim| claim.spec.volume_name.as_deref())
+        .filter_map(|name| volumes.iter().find(|v| v.metadata.name == name))
+        .map(|volume| volume_locality(volume, node))
+        .sum()
+}
+
 /// Decide a Node for every unscheduled, non-terminal Pod, in Pod name order.
 ///
 /// Filter: Node is Ready, not unschedulable, its labels contain every key/value
@@ -75,6 +133,35 @@ fn score(cap: Amount, used: Amount) -> u128 {
 /// Pods that fit nowhere get no decision. Decisions in one call account for
 /// each other, so a batch never overcommits a Node.
 pub fn schedule(nodes: &[Node], pods: &[Pod]) -> Vec<Bind> {
+    schedule_with_volumes(nodes, pods, &[], &[])
+}
+
+/// [`schedule`] plus a Volume replica locality component in the score.
+///
+/// Filter and tie-breaking are unchanged; locality is a preference, never a
+/// filter, so a Pod still binds away from its replicas when no replica Node
+/// fits. The total score is the least-allocated score (0..=2000: free share
+/// per mille summed over cpu and memory) plus, per claim bound to a known
+/// Volume, the locality component of that Volume on the Node:
+///
+/// - in-sync replica, no corrupt extents: +1000 (hint 100 x weight 10);
+/// - catching-up replica: +(99 - lag, floored at 1) x 10, where lag is the
+///   newest reported generation of the Volume minus this replica's;
+/// - diverged replica, or any corrupt extents: -1000;
+/// - no replica on the Node, unbound claim, missing Volume, or a Volume
+///   with no reported replicas: 0.
+///
+/// So one in-sync replica can outweigh up to half the least-allocated
+/// range: it beats a moderately emptier non-replica Node, but a nearly
+/// full replica Node still loses to an empty one. Multiple bound claims
+/// sum, so a Node holding replicas of several mounted Volumes scores
+/// higher than one holding a single replica.
+pub fn schedule_with_volumes(
+    nodes: &[Node],
+    pods: &[Pod],
+    volumes: &[Volume],
+    claims: &[VolumeClaim],
+) -> Vec<Bind> {
     let mut used: BTreeMap<&str, Amount> = BTreeMap::new();
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
     for p in pods.iter().filter(|p| consumes(p)) {
@@ -106,7 +193,11 @@ pub fn schedule(nodes: &[Node], pods: &[Pod]) -> Vec<Bind> {
                 let cap = &n.spec.capacity;
                 let cap = (cap.cpu_millis as u128, cap.memory_bytes as u128);
                 let c = count.get(n.metadata.name.as_str()).copied().unwrap_or(0);
-                (after.0 <= cap.0 && after.1 <= cap.1).then(|| (score(cap, after), c, n, after))
+                (after.0 <= cap.0 && after.1 <= cap.1).then(|| {
+                    let total = score(cap, after) as i128
+                        + locality(pod, &n.metadata.name, volumes, claims);
+                    (total, c, n, after)
+                })
             })
             // Highest score, then fewest consuming Pods, then smallest name.
             .max_by(|a, b| {
@@ -131,7 +222,10 @@ pub fn schedule(nodes: &[Node], pods: &[Pod]) -> Vec<Bind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleetr_api::types::{Container, NodeSpec, ObjectMeta, Resources};
+    use fleetr_api::types::{
+        AccessMode, Container, NodeSpec, ObjectMeta, Resources, VolumeClaimSpec,
+        VolumeReplicaStatus, VolumeSpec, VolumeStatus,
+    };
 
     fn node(name: &str, cpu: u64, mem: u64, rv: u64) -> Node {
         let mut n = Node {
@@ -396,6 +490,233 @@ mod tests {
         for (name, nodes, pods, want) in cases {
             assert_eq!(placed(&schedule(&nodes, &pods)), want, "{name}");
         }
+    }
+
+    fn replica(
+        node: &str,
+        state: ReplicaSyncState,
+        generation: u64,
+        corrupt: u64,
+    ) -> VolumeReplicaStatus {
+        VolumeReplicaStatus {
+            node: node.into(),
+            state,
+            generation,
+            corrupt_extents: corrupt,
+        }
+    }
+
+    fn volume(name: &str, replicas: Vec<VolumeReplicaStatus>) -> Volume {
+        Volume {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: VolumeSpec {
+                size_bytes: 1,
+                replicas: 3,
+                access_mode: AccessMode::ReadWriteMany,
+                nodes: None,
+            },
+            status: VolumeStatus {
+                ready: false,
+                replicas,
+            },
+        }
+    }
+
+    fn claim(name: &str, volume_name: Option<&str>) -> VolumeClaim {
+        VolumeClaim {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: VolumeClaimSpec {
+                size_bytes: 1,
+                access_mode: AccessMode::ReadWriteMany,
+                volume_name: volume_name.map(Into::into),
+            },
+        }
+    }
+
+    fn mounting(name: &str, claims: &[&str]) -> Pod {
+        let mut p = pod(name, 100, 100, None);
+        p.spec.volume_claims = claims.iter().map(|c| c.to_string()).collect();
+        p
+    }
+
+    #[test]
+    fn in_sync_replica_beats_emptier_non_replica() {
+        // b holds an in-sync replica but is 40% full; a is empty. Without
+        // locality a wins on least-allocated; +1000 locality flips it to b.
+        // Removing the locality component makes this fail.
+        let nodes = vec![node("a", 1000, 1000, 1), node("b", 1000, 1000, 1)];
+        let pods = vec![pod("x", 400, 400, Some("b")), mounting("p", &["data"])];
+        let volumes = vec![volume(
+            "vol",
+            vec![replica("b", ReplicaSyncState::InSync, 10, 0)],
+        )];
+        let claims = vec![claim("data", Some("vol"))];
+        assert_eq!(
+            placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+            vec![("p", "b")]
+        );
+        // Control: the same snapshot without volumes binds the empty Node.
+        assert_eq!(placed(&schedule(&nodes, &pods)), vec![("p", "a")]);
+    }
+
+    #[test]
+    fn nearly_full_replica_node_loses_to_empty() {
+        // Locality is a preference, not a filter or an override: b at 95%
+        // full scores ~100 + 1000, still below empty a at ~1800.
+        let nodes = vec![node("a", 1000, 1000, 1), node("b", 1000, 1000, 1)];
+        let pods = vec![pod("x", 850, 850, Some("b")), mounting("p", &["data"])];
+        let volumes = vec![volume(
+            "vol",
+            vec![replica("b", ReplicaSyncState::InSync, 10, 0)],
+        )];
+        let claims = vec![claim("data", Some("vol"))];
+        assert_eq!(
+            placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+            vec![("p", "a")]
+        );
+    }
+
+    #[test]
+    fn corrupt_or_diverged_replica_loses_to_healthy_non_replica() {
+        // a holds the bad replica and is emptier than b; the -1000 penalty
+        // must still send the Pod to b. Both corrupt extents on an in-sync
+        // replica and a diverged replica count as bad.
+        for bad in [
+            replica("a", ReplicaSyncState::InSync, 10, 3),
+            replica("a", ReplicaSyncState::Diverged, 10, 0),
+        ] {
+            let nodes = vec![node("a", 1000, 1000, 1), node("b", 1000, 1000, 1)];
+            let pods = vec![pod("x", 400, 400, Some("b")), mounting("p", &["data"])];
+            let volumes = vec![volume("vol", vec![bad])];
+            let claims = vec![claim("data", Some("vol"))];
+            assert_eq!(
+                placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+                vec![("p", "b")]
+            );
+        }
+        // But it is never a filter: with only the corrupt Node fitting, the
+        // Pod still binds there.
+        let nodes = vec![node("a", 1000, 1000, 1)];
+        let pods = vec![mounting("p", &["data"])];
+        let volumes = vec![volume(
+            "vol",
+            vec![replica("a", ReplicaSyncState::Diverged, 10, 0)],
+        )];
+        let claims = vec![claim("data", Some("vol"))];
+        assert_eq!(
+            placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+            vec![("p", "a")]
+        );
+    }
+
+    #[test]
+    fn catching_up_replica_scores_between_in_sync_and_none() {
+        // a: catching up, lag 50 behind b's in-sync replica. b is fuller,
+        // so least-allocated alone picks a; in-sync +1000 on b must beat
+        // catching-up +(99-50)*10 = +490 on a.
+        let nodes = vec![node("a", 1000, 1000, 1), node("b", 1000, 1000, 1)];
+        let pods = vec![pod("x", 200, 200, Some("b")), mounting("p", &["data"])];
+        let volumes = vec![volume(
+            "vol",
+            vec![
+                replica("a", ReplicaSyncState::CatchingUp, 50, 0),
+                replica("b", ReplicaSyncState::InSync, 100, 0),
+            ],
+        )];
+        let claims = vec![claim("data", Some("vol"))];
+        assert_eq!(
+            placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+            vec![("p", "b")]
+        );
+        // And a catching-up replica alone still beats an emptier
+        // non-replica Node when the lag is small: a is 40% full with a
+        // lag-0 catching-up replica (+990), b is empty.
+        let pods = vec![pod("x", 400, 400, Some("a")), mounting("p", &["data"])];
+        let volumes = vec![volume(
+            "vol",
+            vec![replica("a", ReplicaSyncState::CatchingUp, 100, 0)],
+        )];
+        assert_eq!(
+            placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+            vec![("p", "a")]
+        );
+    }
+
+    #[test]
+    fn unbound_or_missing_volume_schedules_exactly_as_today() {
+        // Every no-locality shape must reproduce plain schedule() bit for
+        // bit, including tie-breaking: unbound claim, claim bound to a
+        // missing Volume, Volume with no reported replicas, and a claim
+        // name absent from the snapshot.
+        let nodes = vec![
+            node("a", 1000, 1000, 1),
+            node("b", 1000, 1000, 1),
+            node("c", 1000, 1000, 1),
+        ];
+        let pods = vec![
+            pod("x", 300, 300, Some("a")),
+            mounting("p1", &["data"]),
+            mounting("p2", &["data"]),
+        ];
+        let want = schedule(&nodes, &pods);
+        assert_eq!(want.len(), 2);
+        let cases: Vec<(Vec<Volume>, Vec<VolumeClaim>)> = vec![
+            (vec![], vec![claim("data", None)]),
+            (vec![], vec![claim("data", Some("gone"))]),
+            (
+                vec![volume("vol", vec![])],
+                vec![claim("data", Some("vol"))],
+            ),
+            (vec![], vec![]),
+        ];
+        for (volumes, claims) in cases {
+            assert_eq!(
+                schedule_with_volumes(&nodes, &pods, &volumes, &claims),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_claims_sum_locality() {
+        // a holds a replica of one mounted Volume, b of both; b is fuller
+        // by enough that one replica would not flip it, but two do.
+        let nodes = vec![node("a", 1000, 1000, 1), node("b", 1000, 1000, 1)];
+        let pods = vec![
+            pod("x", 400, 400, Some("b")),
+            mounting("p", &["data", "logs"]),
+        ];
+        let volumes = vec![
+            volume("vol1", vec![replica("a", ReplicaSyncState::InSync, 1, 0)]),
+            volume("vol2", vec![replica("b", ReplicaSyncState::InSync, 1, 0)]),
+        ];
+        let claims = vec![claim("data", Some("vol1")), claim("logs", Some("vol2"))];
+        // a: 1800 + 1000; b: 1000 + 1000 -> a wins with one replica each.
+        assert_eq!(
+            placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+            vec![("p", "a")]
+        );
+        // Give b a replica of vol1 too: b gains another +1000 and wins.
+        let volumes = vec![
+            volume(
+                "vol1",
+                vec![
+                    replica("a", ReplicaSyncState::InSync, 1, 0),
+                    replica("b", ReplicaSyncState::InSync, 1, 0),
+                ],
+            ),
+            volume("vol2", vec![replica("b", ReplicaSyncState::InSync, 1, 0)]),
+        ];
+        assert_eq!(
+            placed(&schedule_with_volumes(&nodes, &pods, &volumes, &claims)),
+            vec![("p", "b")]
+        );
     }
 
     #[test]
